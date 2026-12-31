@@ -1,4 +1,8 @@
+import json
+import sys
+import types
 from dataclasses import asdict
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -247,3 +251,64 @@ def test_a_missing_file_is_fetched_from_the_release_under_its_name_there_and_a_f
     assert asked[-1].endswith("/hand.npz")
     said = capsys.readouterr().out
     assert said.count("30 to 60 seconds") == 1 and said.index("30 to 60 seconds") < said.index("downloading it") and mini.FETCHED == ["inksight-weights.npz", "hand.npz"]
+
+
+READ = json.dumps({"cells": [{"n": 1, "text": "hello", "legibility": 8}, {"n": 2, "text": " fox ", "legibility": 5}]})
+
+
+def test_claude_reads_a_sheet_of_words_in_one_call_and_its_cost_is_counted(monkeypatch):
+    monkeypatch.delenv("CLAUDE_MODEL", raising=False)
+    answer = types.SimpleNamespace(stop_reason="end_turn", content=[types.SimpleNamespace(type="text", text=READ)],
+                                   usage=types.SimpleNamespace(input_tokens=1_000_000, output_tokens=0))
+    client = mock.MagicMock()
+    client.beta.messages.create.return_value = answer
+    reader = hand.Transcriber(client=client, reader="claude")
+    assert reader.model == "claude-sonnet-5-5"
+    assert reader([Image.new("L", (80, 30), 255)] * 3) == [("hello", 8), ("fox", 5), ("", 0)]
+    assert client.beta.messages.create.call_count == 1 and abs(reader.spent - 2.0) < 1e-9
+    asked = client.beta.messages.create.call_args.kwargs
+    assert asked["output_config"]["format"]["schema"] is sys.modules[hand.Transcriber.__module__].SCHEMA
+    client.beta.messages.create.return_value = types.SimpleNamespace(stop_reason="refusal", content=[], usage=answer.usage)
+    assert reader([Image.new("L", (80, 30), 255)] * 2) == [("", 0)] * 2
+
+
+def test_gemini_reads_the_same_sheet_as_json_under_a_schema_it_accepts(monkeypatch):
+    genai_types = types.SimpleNamespace(Part=types.SimpleNamespace(from_bytes=lambda data, mime_type: (mime_type, data[:4])),
+                                        GenerateContentConfig=lambda **kw: kw)
+    genai = types.ModuleType("google.genai")
+    genai.types = genai_types
+    google = types.ModuleType("google")
+    google.genai = genai
+    for name, module in [("google", google), ("google.genai", genai), ("google.genai.types", genai_types)]:
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
+    client = mock.MagicMock()
+    client.models.generate_content.return_value = types.SimpleNamespace(
+        text=READ, usage_metadata=types.SimpleNamespace(prompt_token_count=2_000_000, candidates_token_count=1_000_000))
+    reader = hand.Transcriber(client=client, reader="gemini")
+    assert reader.model == "gemini-test"
+    assert reader([Image.new("L", (80, 30), 255)] * 3) == [("hello", 8), ("fox", 5), ("", 0)]
+    assert abs(reader.spent - (2 * 0.5 + 1 * 3.0)) < 1e-9
+    asked = client.models.generate_content.call_args.kwargs
+    assert asked["model"] == "gemini-test" and asked["contents"][0] == ("image/png", b"\x89PNG") and "There are 3 cells." in asked["contents"][1]
+    assert asked["config"]["response_mime_type"] == "application/json" and "additionalProperties" not in json.dumps(asked["config"]["response_schema"])
+    client.models.generate_content.return_value = types.SimpleNamespace(text=None, usage_metadata=None)
+    assert reader([Image.new("L", (80, 30), 255)] * 2) == [("", 0)] * 2
+
+
+def test_auto_takes_claude_when_both_keys_are_set_gemini_when_only_its_key_is_and_stops_without_one(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY or GEMINI_API_KEY"):
+        hand.reader_for("auto")
+    monkeypatch.setenv("GEMINI_API_KEY", "g")
+    assert hand.reader_for("auto") == "gemini"
+    with pytest.raises(SystemExit, match="--reader claude needs ANTHROPIC_API_KEY"):
+        hand.reader_for("claude")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
+    assert hand.reader_for("auto") == "claude" and hand.reader_for("gemini") == "gemini"
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.delenv("GEMINI_API_KEY")
+    (tmp_path / ".env").write_text("GEMINI_API_KEY='from-file'\n")
+    assert hand.reader_for("auto") == "gemini"
