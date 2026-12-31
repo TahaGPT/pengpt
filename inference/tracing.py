@@ -587,7 +587,21 @@ def pick(job):
         return best or {"error": f"pick: {type(e).__name__}: {e}"}
 
 
-MODEL, PRICE = "claude-sonnet-5-5", (2.0, 10.0)
+READERS = {"claude": ("claude-sonnet-5-5", (2.0, 10.0), ("ANTHROPIC_API_KEY",)),
+           "gemini": ("gemini-3.7-flash", (0.5, 3.0), ("GEMINI_API_KEY", "GOOGLE_API_KEY"))}
+MODEL, PRICE = READERS["claude"][:2]
+
+
+def reader_for(name="auto"):
+    """The reader to use: the one named, or under "auto" the first whose API key is set (Claude, then Gemini)."""
+    load_env()
+    if name == "auto":
+        name = next((n for n, (_, _, keys) in READERS.items() if any(os.environ.get(k) for k in keys)), None)
+        if name is None:
+            raise SystemExit("set ANTHROPIC_API_KEY or GEMINI_API_KEY (or put one in .env): a model reads the words in the photo")
+    elif not any(os.environ.get(k) for k in READERS[name][2]):
+        raise SystemExit(f"--reader {name} needs {' or '.join(READERS[name][2])} (in the environment or .env)")
+    return name
 
 
 PER, COLS, CELL_W, CELL_H, MIN_HEIGHT = 20, 2, 520, 120, 16
@@ -624,28 +638,48 @@ def sheet(images):
 
 class Transcriber:
 
-    def __init__(self, model=MODEL, max_cost=5.0, workers=6, client=None):
+    def __init__(self, model=None, max_cost=5.0, workers=6, client=None, reader="claude"):
+        default, self.price, _ = READERS[reader]
         if client is None:
-            import anthropic
             load_env()
-            client = anthropic.Anthropic()
-        self.client, self.model, self.max_cost, self.workers = client, model, max_cost, workers
+            if reader == "claude":
+                import anthropic
+                client = anthropic.Anthropic()
+            else:
+                from google import genai
+                client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+        model = model or os.environ.get(f"{reader.upper()}_MODEL") or default
+        self.client, self.model, self.reader, self.max_cost, self.workers = client, model, reader, max_cost, workers
         self.spent, self.lock = 0.0, threading.Lock()
 
-    def read(self, images):
-        if self.spent > self.max_cost:
-            raise RuntimeError(f"transcription stopped: ${self.spent:.2f} spent, cap ${self.max_cost:.2f}")
-        data = base64.standard_b64encode(sheet(images)).decode()
+    def ask_claude(self, png, prompt):
+        data = base64.standard_b64encode(png).decode()
         r = self.client.beta.messages.create(
             model=self.model, max_tokens=16000, betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             output_config={"format": {"type": "json_schema", "schema": SCHEMA}},
             messages=[{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
-                                                   {"type": "text", "text": f"{PROMPT} There are {len(images)} cells."}]}])
+                                                   {"type": "text", "text": prompt}]}])
+        text = None if r.stop_reason == "refusal" else next(b.text for b in r.content if b.type == "text")
+        return text, r.usage.input_tokens, r.usage.output_tokens
+
+    def ask_gemini(self, png, prompt):
+        from google.genai import types
+        strip = lambda o: {k: strip(v) for k, v in o.items() if k != "additionalProperties"} if isinstance(o, dict) else o
+        r = self.client.models.generate_content(
+            model=self.model, contents=[types.Part.from_bytes(data=png, mime_type="image/png"), prompt],
+            config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=strip(SCHEMA)))
+        u = r.usage_metadata
+        return r.text or None, (u.prompt_token_count or 0) if u else 0, (u.candidates_token_count or 0) if u else 0
+
+    def read(self, images):
+        if self.spent > self.max_cost:
+            raise RuntimeError(f"transcription stopped: ${self.spent:.2f} spent, cap ${self.max_cost:.2f}")
+        ask = self.ask_claude if self.reader == "claude" else self.ask_gemini
+        text, tokens_in, tokens_out = ask(sheet(images), f"{PROMPT} There are {len(images)} cells.")
         with self.lock:
-            self.spent += r.usage.input_tokens / 1e6 * PRICE[0] + r.usage.output_tokens / 1e6 * PRICE[1]
-        if r.stop_reason == "refusal":
+            self.spent += tokens_in / 1e6 * self.price[0] + tokens_out / 1e6 * self.price[1]
+        if text is None:
             return [("", 0)] * len(images)
-        text = next(b.text for b in r.content if b.type == "text")
         cells = {c["n"]: (c["text"].strip(), int(c["legibility"])) for c in json.loads(text)["cells"]}
         return [cells.get(k + 1, ("", 0)) for k in range(len(images))]
 

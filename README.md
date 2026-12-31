@@ -104,9 +104,10 @@ the hands. In Python, `Pen("hand.npz").write(text, writer)` returns each word's 
 375 MB download beside the model's 50 MB. `Pen("sketch.npz").draw("a cat")` returns a drawing's points; `--guidance`, `--ink` and
 `--strokes` push a drawing towards its words, or ask for more or less of it.
 
-**A hand from a photo.** `hand.py` boxes the words in a photo, has Claude read them, traces the clearest eight with InkSight, and
+**A hand from a photo.** `hand.py` boxes the words in a photo, has Claude or Gemini read them, traces the clearest eight with InkSight, and
 fits one style vector to the traces with the model frozen; the sampling temperature is set from how unpredictable the photo's ink is
-to the model. About 10 seconds on a laptop for the letter above. It needs `ANTHROPIC_API_KEY` (in the environment or `.env`) and the
+to the model. About 10 seconds on a laptop for the letter above. It needs `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` (in the environment or `.env`; `--reader claude` or `--reader gemini` picks one
+when both are set, and Claude is the default) and the
 InkSight weights (Apache 2.0, 0.7 GB), which download from the release into `inksight/` the first time.
 
 **Training.**

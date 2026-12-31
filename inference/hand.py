@@ -16,7 +16,7 @@ from scipy import ndimage
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 import pen as mini
 import pengpt as P
-from tracing import PLAIN, TEXT, InkSight, Transcriber, flatten, ink_mask, load_env, pick, shrink, standardize, trace_round, variants
+from tracing import PLAIN, TEXT, InkSight, Transcriber, flatten, ink_mask, load_env, pick, reader_for, shrink, standardize, trace_round, variants
 
 
 def load_photo(path, side=2000):
@@ -74,13 +74,13 @@ def find_words(img, most=16):
     return sorted(crops, key=lambda c: -c.width)[:most], h
 
 
-def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6):
+def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6, reader="claude"):
     preps = []
     for crop in crops:
         img, scale = shrink(crop.convert("RGB"))
         preps.append({"row": {"text": "x" * round(crop.width / h)}, "scale": scale, "variants": variants(img)})
     with ThreadPoolExecutor(1) as ex:
-        reads = ex.submit(Transcriber(max_cost=0.5), crops)
+        reads = ex.submit(Transcriber(max_cost=0.5, reader=reader), crops)
         found = trace_round(tracer, preps, [("mono", PLAIN), ("raw", PLAIN)], 64)
         reads = reads.result()
     good = [i for i, (t, leg) in enumerate(reads) if leg >= min_legibility and 2 <= len(t) <= 12 and t.isascii() and " " not in t and any(c.islower() for c in t)]
@@ -187,6 +187,8 @@ def main():
     p.add_argument("text", nargs="?", default="The quick brown fox jumps over the lazy dog")
     p.add_argument("--model", default="hand.npz")
     p.add_argument("--tracer", default="inksight")
+    p.add_argument("--reader", default="auto", choices=["auto", "claude", "gemini"],
+                   help="which model reads the words: auto takes Claude if ANTHROPIC_API_KEY is set, else Gemini (GEMINI_API_KEY)")
     p.add_argument("--temperature", type=float, default=None, help="default: matched to how unpredictable the photo's ink is to the model")
     p.add_argument("--top_k", type=int, default=5, help="sample among the k likeliest pen moves, which keeps the spelling")
     p.add_argument("--seed", type=int, default=0)
@@ -195,10 +197,9 @@ def main():
     t = [time.time()]
     lap = lambda: (t.append(time.time()), t[-1] - t[-2])[1]
     load_env()
-    for ok, fix in [(os.path.exists(args.photo), f"no file at {args.photo}"),
-                    (os.environ.get("ANTHROPIC_API_KEY"), "set ANTHROPIC_API_KEY (or put it in .env): Claude reads the words")]:
-        if not ok:
-            raise SystemExit(fix)
+    if not os.path.exists(args.photo):
+        raise SystemExit(f"no file at {args.photo}")
+    reader = reader_for(args.reader)
     for f in ("weights.npz", "spm.model"):
         mini.fetch(f"{args.tracer}/{f}", f"inksight-{f}")
     lap()
@@ -207,7 +208,7 @@ def main():
     crops, h = find_words(photo)
     if len(crops) < 3:
         raise SystemExit(f"found {len(crops)} words in the photo, need at least 3: photograph a few lines of dark handwriting on plain paper, with the whole words in frame")
-    words, read = trace_words(InkSight(args.tracer), crops, h)
+    words, read = trace_words(InkSight(args.tracer), crops, h, reader=reader)
     print(f"{len(crops)} words boxed, {read} read clearly, {len(words)} traced cleanly in {lap():.1f}s: {' '.join(w['text'] for w in words)}")
     if read < 3:
         raise SystemExit(f"only {read} of {len(crops)} boxed words could be read: is the photo sideways, upside down or out of focus?")
